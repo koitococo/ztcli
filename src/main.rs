@@ -59,22 +59,7 @@ impl Apply for Args {
 
   async fn apply(self, _: Self::Context) -> anyhow::Result<()> {
     match self.cmd {
-      #[cfg(feature = "clap_complete")]
       Command::Completions(args) => args.apply(()).await?,
-      #[cfg(feature = "clap_usage")]
-      Command::Usage => {
-        use clap::CommandFactory as _;
-
-        clap_usage::generate(
-          &mut Args::command(),
-          std::env::current_exe()
-            .unwrap()
-            .file_name()
-            .map(|v| v.to_string_lossy().to_string())
-            .unwrap_or("ztcli".to_string()),
-          &mut std::io::stdout(),
-        );
-      }
       _ => {
         let Some(token) = self.token.clone().or_else(|| match std::fs::read_to_string(&self.token_path) {
           Ok(content) => Some(content),
@@ -95,11 +80,7 @@ impl Apply for Args {
 
 #[derive(Debug, Parser)]
 enum Command {
-  #[cfg(feature = "clap_complete")]
   Completions(CompletionsArgs),
-
-  #[cfg(feature = "clap_usage")]
-  Usage,
 
   /// Show status of the node
   Status,
@@ -190,13 +171,11 @@ impl Apply for Command {
   }
 }
 
-#[cfg(feature = "clap_complete")]
 #[derive(Debug, Parser)]
 struct CompletionsArgs {
   shell: clap_complete::Shell,
 }
 
-#[cfg(feature = "clap_complete")]
 impl Apply for CompletionsArgs {
   type Context = ();
 
