@@ -58,21 +58,37 @@ impl Apply for Args {
   type Context = ();
 
   async fn apply(self, _: Self::Context) -> anyhow::Result<()> {
-    let Some(token) = self.token.clone().or_else(|| match std::fs::read_to_string(&self.token_path) {
-      Ok(content) => Some(content),
-      Err(e) => {
-        log::error!("Failed to read token from path: {:?}", e);
-        None
+    match self.cmd {
+      #[cfg(feature = "clap_complete")]
+      Command::Completions(args) => args.apply(()).await?,
+      #[cfg(feature = "clap_usage")]
+      Command::Usage => {
+        use clap::CommandFactory as _;
+
+        clap_usage::generate(
+          &mut Args::command(),
+          std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .map(|v| v.to_string_lossy().to_string())
+            .unwrap_or("ztcli".to_string()),
+          &mut std::io::stdout(),
+        );
       }
-    }) else {
-      anyhow::bail!("No authentication token provided");
-    };
-
-    //TODO:
-
-    let client = ztapi::Client::new(self.endpoint.as_str(), &token)?;
-    self.cmd.apply(client).await?;
-
+      _ => {
+        let Some(token) = self.token.clone().or_else(|| match std::fs::read_to_string(&self.token_path) {
+          Ok(content) => Some(content),
+          Err(e) => {
+            log::error!("Failed to read token from path: {:?}", e);
+            None
+          }
+        }) else {
+          anyhow::bail!("No authentication token provided");
+        };
+        let client = ztapi::Client::new(self.endpoint.as_str(), &token)?;
+        self.cmd.apply(client).await?;
+      }
+    }
     Ok(())
   }
 }
@@ -89,13 +105,19 @@ enum Command {
   Status,
 
   /// List all joined networks
-  ListNetworks,
+  Networks,
 
-  /// Get information about a specific joined network or edit it
-  Network(NetEditArgs),
+  /// Show information about a specific network
+  Network(NetArgs),
+
+  /// Join a network or Update an existing network
+  Join(NetJoinArgs),
+
+  /// Leave a network
+  Leave(NetArgs),
 
   /// List all peers
-  ListPeers,
+  Peers,
 
   /// Show information about a specific peer
   PeerInfo(PeerInfoArgs),
@@ -115,36 +137,33 @@ impl Apply for Command {
 
   async fn apply(self, client: Self::Context) -> anyhow::Result<()> {
     match self {
-      #[cfg(feature = "clap_complete")]
-      Self::Completions(args) => args.apply(()).await?,
-      #[cfg(feature = "clap_usage")]
-      Self::Usage => {
-        use clap::CommandFactory as _;
-
-        clap_usage::generate(
-          &mut Args::command(),
-          std::env::current_exe()
-            .unwrap()
-            .file_name()
-            .map(|v| v.to_string_lossy().to_string())
-            .unwrap_or("ztcli".to_string()),
-          &mut std::io::stdout(),
-        );
-      }
       Self::Status => {
         let r = client.get_status().await?;
         log::info!("Node status: {:?}", r);
         pretty_print(&r);
       }
-      Self::ListNetworks => {
+      Self::Networks => {
         let r = client.get_networks().await?;
         log::info!("Networks information: {:?}", r);
         for i in r {
           pretty_print(&i);
         }
       }
-      Self::Network(args) => args.apply(client).await?,
-      Self::ListPeers => {
+      Self::Network(args) => {
+        let r = client.get_network(&args.network_id).await?;
+        log::info!("Network information: {:?}", r);
+        pretty_print(&r);
+      }
+      Self::Join(args) => {
+        let r = client.update_network(&args.network_id.clone(), &args.into()).await?;
+        log::info!("Network joined or updated successfully: {:?}", r);
+        pretty_print(&r);
+      }
+      Self::Leave(args) => {
+        client.delete_network(&args.network_id).await?;
+        log::info!("Network deleted successfully");
+      }
+      Self::Peers => {
         let r = client.get_peers().await?;
         log::info!("Peers information: {:?}", r);
         for i in r {
@@ -152,7 +171,6 @@ impl Apply for Command {
         }
       }
       Self::PeerInfo(args) => args.apply(client).await?,
-
       Self::ControllerStatus => {
         let r = client.get_controller_status().await?;
         log::info!("Controller status: {:?}", r);
@@ -166,6 +184,7 @@ impl Apply for Command {
         }
       }
       Self::Controller(args) => args.apply(client).await?,
+      _ => unreachable!(),
     }
     Ok(())
   }
@@ -221,17 +240,19 @@ impl Apply for CtrlNetArgs {
 
 #[derive(Debug, Parser)]
 enum CtrlNetCmds {
-  #[clap(alias = "c")]
   /// Create a new network
   Create(Box<CtrlNetParams>),
 
-  #[clap(alias = "u")]
   /// Update an existing network
   Update(Box<CtrlNetParams>),
 
-  #[clap(alias = "m")]
-  /// Manage network members
+  /// Show member info
   Member(CtrlNetMemArgs),
+
+  /// Update member information
+  MemberUpdate(CtrlNetMemUpdateArgs),
+
+  MemberTag(CtrlNetMemTagArgs),
 
   /// Show details of the network
   Info,
@@ -266,7 +287,19 @@ impl Apply for CtrlNetCmds {
         log::info!("Network updated successfully: {:?}", r);
         pretty_print(&r);
       }
-      Self::Member(args) => args.apply((client, network_id.clone(), network_state.clone())).await?,
+      Self::Member(args) => {
+        let r = client.get_controller_network_member(&network_id, &args.member_id).await?;
+        log::info!("Member information: {:?}", r);
+        pretty_print(&r);
+      }
+      Self::MemberUpdate(args) => {
+        let r = client.update_controller_network_member(&network_id, &args.member_id.clone(), &args.into()).await?;
+        log::info!("Member information: {:?}", r);
+        pretty_print(&r);
+      }
+      Self::MemberTag(args) => {
+        args.apply(network_state.clone()).await?;
+      }
       Self::Info => {
         let r = client.get_controller_network(&network_id).await?;
         log::info!("Network information: {:?}", r);
@@ -455,57 +488,14 @@ struct CtrlNetMemArgs {
   #[clap(long, short)]
   /// ID of the member to operate on
   member_id: String,
-
-  #[clap(subcommand)]
-  cmd: CtrlNetMemCmds,
-}
-
-impl Apply for CtrlNetMemArgs {
-  type Context = (Client, String, CtrlNetMemTagStatesRef);
-
-  async fn apply(self, (client, network_id, ps): Self::Context) -> anyhow::Result<()> {
-    self.cmd.apply((client, network_id, self.member_id, ps)).await
-  }
 }
 
 #[derive(Debug, Parser)]
-#[clap(value_enum)]
-enum CtrlNetMemCmds {
-  /// Show member information
-  Info,
+struct CtrlNetMemUpdateArgs {
+  #[clap(long, short)]
+  /// ID of the member to operate on
+  member_id: String,
 
-  /// Update member information
-  Update(Box<CtrlNetMemParams>),
-
-  Tag(CtrlNetMemTagArgs),
-}
-
-impl Apply for CtrlNetMemCmds {
-  type Context = (Client, String, String, CtrlNetMemTagStatesRef);
-
-  async fn apply(self, (client, network_id, member_id, ps): Self::Context) -> anyhow::Result<()> {
-    match self {
-      Self::Info => {
-        let r = client.get_controller_network_member(&network_id, &member_id).await?;
-        log::info!("Member information: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::Update(params) => {
-        let body = (*params).into();
-        let r = client.update_controller_network_member(&network_id, &member_id, &body).await?;
-        log::info!("Member information: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::Tag(args) => {
-        args.apply((member_id, ps)).await?;
-      }
-    }
-    Ok(())
-  }
-}
-
-#[derive(Debug, Parser)]
-struct CtrlNetMemParams {
   #[clap(long)]
   /// Active bridge status for the member
   active_bridge: Option<bool>,
@@ -555,8 +545,8 @@ struct CtrlNetMemParams {
   v_rev: Option<i64>,
 }
 
-impl From<CtrlNetMemParams> for crate::ztapi::types::ControllerNetworkMember {
-  fn from(params: CtrlNetMemParams) -> Self {
+impl From<CtrlNetMemUpdateArgs> for crate::ztapi::types::ControllerNetworkMember {
+  fn from(params: CtrlNetMemUpdateArgs) -> Self {
     crate::ztapi::types::ControllerNetworkMember {
       active_bridge: params.active_bridge,
       address: params.address,
@@ -576,6 +566,11 @@ impl From<CtrlNetMemParams> for crate::ztapi::types::ControllerNetworkMember {
 
 #[derive(Debug, Parser)]
 struct CtrlNetMemTagArgs {
+  #[clap(long, short)]
+  /// ID of the member to operate on
+  member_id: String,
+
+  #[clap(long, short)]
   tag: Option<String>,
 }
 
@@ -585,23 +580,23 @@ struct CtrlNetMemTagStates {
 }
 
 impl Apply for CtrlNetMemTagArgs {
-  type Context = (String, CtrlNetMemTagStatesRef);
+  type Context = CtrlNetMemTagStatesRef;
 
-  async fn apply(self, (id, ref_state): Self::Context) -> anyhow::Result<()> {
+  async fn apply(self, ref_state: Self::Context) -> anyhow::Result<()> {
     let mut borrowed_state = ref_state.borrow_mut();
     let network_state = borrowed_state.as_mut().unwrap();
     if let Some(tag) = self.tag {
       if tag.is_empty() {
-        network_state.tags.remove(&id);
-        log::info!("Tag removed for {}", id);
+        network_state.tags.remove(&self.member_id);
+        log::info!("Tag removed for {}", self.member_id);
       } else {
-        network_state.tags.insert(id.clone(), tag.clone());
-        log::info!("Tag set for {}: {}", id, tag);
+        network_state.tags.insert(self.member_id.clone(), tag.clone());
+        log::info!("Tag set for {}: {}", self.member_id, tag);
       }
-    } else if let Some(tag) = network_state.tags.get(&id) {
+    } else if let Some(tag) = network_state.tags.get(&self.member_id) {
       pretty_print(tag);
     } else {
-      log::info!("No tag found for {}", id);
+      log::info!("No tag found for {}", self.member_id);
     }
     Ok(())
   }
@@ -626,60 +621,18 @@ impl Apply for PeerInfoArgs {
 }
 
 #[derive(Debug, Parser)]
-struct NetEditArgs {
+struct NetArgs {
+  #[clap(long, short)]
+  /// ID of the network to operate on
+  network_id: String,
+}
+
+#[derive(Debug, Parser)]
+struct NetJoinArgs {
   #[clap(long, short)]
   /// ID of the network to operate on
   network_id: String,
 
-  #[clap(subcommand)]
-  cmd: NetEditCmds,
-}
-
-impl Apply for NetEditArgs {
-  type Context = Client;
-
-  async fn apply(self, client: Self::Context) -> anyhow::Result<()> { self.cmd.apply((client, self.network_id)).await }
-}
-
-#[derive(Debug, Parser)]
-enum NetEditCmds {
-  /// Show information about a specific network
-  Info,
-
-  /// Join a network or Update an existing network
-  Update(Box<NetParams>),
-
-  /// Leave a network
-  Delete,
-}
-
-impl Apply for NetEditCmds {
-  type Context = (Client, String);
-
-  async fn apply(self, (client, network_id): Self::Context) -> anyhow::Result<()> {
-    match self {
-      Self::Info => {
-        let r = client.get_network(&network_id).await?;
-        log::info!("Network information: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::Update(args) => {
-        let body = (*args).into();
-        let r = client.update_network(&network_id, &body).await?;
-        log::info!("Network joined or updated successfully: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::Delete => {
-        client.delete_network(&network_id).await?;
-        log::info!("Network deleted successfully");
-      }
-    }
-    Ok(())
-  }
-}
-
-#[derive(Debug, Parser)]
-struct NetParams {
   #[clap(long)]
   /// Let ZeroTier modify the system's default route
   allow_default: Option<bool>,
@@ -745,8 +698,8 @@ struct NetParams {
   type_: Option<String>,
 }
 
-impl From<NetParams> for crate::ztapi::types::Network {
-  fn from(params: NetParams) -> Self {
+impl From<NetJoinArgs> for crate::ztapi::types::Network {
+  fn from(params: NetJoinArgs) -> Self {
     // Convert NetParams to Network
     crate::ztapi::types::Network {
       allow_default: params.allow_default,
