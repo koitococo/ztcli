@@ -112,17 +112,26 @@ enum Command {
   /// Show status of the node
   Status,
 
-  /// Manage network controller
-  #[clap(subcommand, alias = "c")]
-  Controller(CtrlCmds),
+  /// List all joined networks
+  ListNetworks,
 
-  /// Manage networks
-  #[clap(subcommand, alias = "n")]
-  Network(NetCmds),
+  /// Get information about a specific joined network or edit it
+  Network(NetEditArgs),
 
-  /// Manage peers
-  #[clap(subcommand, alias = "p")]
-  Peer(PeerCmds),
+  /// List all peers
+  ListPeers,
+
+  /// Show information about a specific peer
+  PeerInfo(PeerInfoArgs),
+
+  /// Show status of the controller
+  ControllerStatus,
+
+  /// List all networks managed by the controller
+  ControllerList,
+
+  /// Manage controller networks
+  Controller(CtrlNetArgs),
 }
 
 impl Apply for Command {
@@ -152,9 +161,36 @@ impl Apply for Command {
         log::info!("Node status: {:?}", r);
         pretty_print(&r);
       }
-      Self::Controller(args) => args.apply(client, ps).await?,
+      Self::ListNetworks => {
+        let r = client.get_networks().await?;
+        log::info!("Networks information: {:?}", r);
+        for i in r {
+          pretty_print(&i);
+        }
+      }
       Self::Network(args) => args.apply(client, &mut ()).await?,
-      Self::Peer(args) => args.apply(client, &mut ()).await?,
+      Self::ListPeers => {
+        let r = client.get_peers().await?;
+        log::info!("Peers information: {:?}", r);
+        for i in r {
+          pretty_print(&i);
+        }
+      }
+      Self::PeerInfo(args) => args.apply(client, &mut ()).await?,
+
+      Self::ControllerStatus => {
+        let r = client.get_controller_status().await?;
+        log::info!("Controller status: {:?}", r);
+        pretty_print(&r);
+      }
+      Self::ControllerList => {
+        let r = client.get_controller_networks().await?;
+        log::info!("Controller networks: {:?}", r);
+        for i in r {
+          pretty_print(&i);
+        }
+      }
+      Self::Controller(args) => args.apply(client, ps).await?,
     }
     Ok(())
   }
@@ -184,43 +220,6 @@ impl Apply for CompletionsArgs {
         .unwrap_or("ztcli".to_string()),
       &mut std::io::stdout(),
     );
-    Ok(())
-  }
-}
-
-#[derive(Debug, Parser)]
-enum CtrlCmds {
-  /// Show status of the controller
-  Status,
-
-  /// List all networks managed by the controller
-  List,
-
-  #[clap(alias = "n")]
-  /// Manage controller networks
-  Network(CtrlNetArgs),
-}
-
-impl Apply for CtrlCmds {
-  type Context = Client;
-  type PersistentState = CtrlNetStates;
-
-  async fn apply(self, client: Self::Context, ps: &mut Self::PersistentState) -> anyhow::Result<()> {
-    match self {
-      Self::Status => {
-        let r = client.get_controller_status().await?;
-        log::info!("Controller status: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::List => {
-        let r = client.get_controller_networks().await?;
-        log::info!("Controller networks: {:?}", r);
-        for i in r {
-          pretty_print(&i);
-        }
-      }
-      Self::Network(args) => args.apply(client, ps).await?,
-    }
     Ok(())
   }
 }
@@ -624,34 +623,6 @@ impl Apply for CtrlNetMemTagArgs {
 }
 
 #[derive(Debug, Parser)]
-enum PeerCmds {
-  /// List all peers
-  List,
-
-  /// Show information about a specific peer
-  Info(PeerInfoArgs),
-}
-
-impl Apply for PeerCmds {
-  type Context = Client;
-  type PersistentState = ();
-
-  async fn apply(self, client: Self::Context, ps: &mut Self::PersistentState) -> anyhow::Result<()> {
-    match self {
-      Self::List => {
-        let r = client.get_peers().await?;
-        log::info!("Peers information: {:?}", r);
-        for i in r {
-          pretty_print(&i);
-        }
-        Ok(())
-      }
-      Self::Info(args) => args.apply(client, ps).await,
-    }
-  }
-}
-
-#[derive(Debug, Parser)]
 struct PeerInfoArgs {
   #[clap(long, short)]
   /// ID of the peer to operate on
@@ -667,34 +638,6 @@ impl Apply for PeerInfoArgs {
     log::info!("Peer information: {:?}", r);
     pretty_print(&r);
     Ok(())
-  }
-}
-
-#[derive(Debug, Parser)]
-enum NetCmds {
-  /// List all networks
-  List,
-
-  /// Get information about a specific network or edit it
-  Edit(NetEditArgs),
-}
-
-impl Apply for NetCmds {
-  type Context = Client;
-  type PersistentState = ();
-
-  async fn apply(self, client: Self::Context, ps: &mut Self::PersistentState) -> anyhow::Result<()> {
-    match self {
-      Self::List => {
-        let r = client.get_networks().await?;
-        log::info!("Networks information: {:?}", r);
-        for i in r {
-          pretty_print(&i);
-        }
-        Ok(())
-      }
-      Self::Edit(args) => args.apply(client, ps).await,
-    }
   }
 }
 
