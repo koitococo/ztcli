@@ -1,6 +1,6 @@
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::HashMap, fmt::Display, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, fmt::Display, fs::exists, rc::Rc};
 use tokio::fs;
 mod ztapi;
 use crate::ztapi::Client;
@@ -269,7 +269,10 @@ impl Apply for CtrlNetCmds {
   async fn apply(self, (client, network_id): Self::Context) -> anyhow::Result<()> {
     const STATE_PATH: &str = "ztcli.json";
 
-    let mut controller_state: CtrlNetStates = {
+    let mut controller_state: CtrlNetStates = 'load_state: {
+      if !exists(STATE_PATH)? {
+        break 'load_state CtrlNetStates { ..Default::default() };
+      }
       let content = fs::read_to_string(STATE_PATH).await?;
       serde_json::from_str(&content)?
     };
@@ -309,20 +312,15 @@ impl Apply for CtrlNetCmds {
         let r = client.get_controller_network_members(&network_id).await?;
 
         log::info!("Members information: {:?}", r);
-        let network_state = controller_state.networks.get(network_id.as_str());
-        if let Some(network_state) = network_state {
-          for (k, v) in r {
-            let msg = if let Some(tag) = network_state.tags.get(&k) {
-              format!("{k}: {v} ({tag})")
-            } else {
-              format!("{k}: {v}")
-            };
-            pretty_print(&msg);
-          }
-        } else {
-          for (k, v) in r {
-            pretty_print(&format!("{k}: {v}"));
-          }
+        let state = network_state.borrow();
+        let state = state.as_ref().unwrap();
+        for (k, v) in r {
+          let msg = if let Some(tag) = state.tags.get(&k) {
+            format!("{k}: {v} ({tag})")
+          } else {
+            format!("{k}: {v}")
+          };
+          pretty_print(&msg);
         }
       }
     }
