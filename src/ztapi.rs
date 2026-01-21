@@ -1,4 +1,3 @@
-use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -340,162 +339,158 @@ pub mod types {
 pub struct Client {
   baseurl: Url,
   token: String,
-  client: reqwest::Client,
 }
 
 impl Client {
-  pub fn new(baseurl: &str, token: &str) -> anyhow::Result<Self> {
-    let client = reqwest::ClientBuilder::new()
-      .connect_timeout(std::time::Duration::from_secs(5))
-      .timeout(std::time::Duration::from_secs(5))
-      .build()?;
-    let r = Self {
-      baseurl: Url::parse(baseurl)?,
+  pub fn new(baseurl: &str, token: &str) -> Self {
+    Self {
+      baseurl: baseurl.parse().unwrap(),
       token: token.to_string(),
-      client,
-    };
-    Ok(r)
-  }
-
-  fn request(&self, method: reqwest::Method, path: &str) -> anyhow::Result<reqwest::RequestBuilder> {
-    let r = self.client.request(method, self.baseurl.join(path)?).header("X-ZT1-AUTH", self.token.clone());
-    Ok(r)
-  }
-
-  async fn exec(&self, request: reqwest::Request) -> anyhow::Result<Response> {
-    let response = self.client.execute(request).await?;
-    let status = response.status();
-    match status {
-      StatusCode::OK => Ok(response),
-      StatusCode::UNAUTHORIZED => anyhow::bail!("unauthorized request"),
-      StatusCode::NOT_FOUND => anyhow::bail!("resource not found"),
-      _ => anyhow::bail!("unexpected response: {}", status),
     }
   }
 
-  async fn json<T: for<'a> Deserialize<'a>>(&self, request: reqwest::Request) -> anyhow::Result<T> {
-    let body = self.exec(request).await?.bytes().await?;
-    let response: T = serde_json::from_slice(&body)?;
-    Ok(response)
+  fn get<T: for<'a> Deserialize<'a>>(&self, path: &str) -> T {
+    ureq::get(self.baseurl.join(path).unwrap().to_string())
+      .header("X-ZT1-AUTH", self.token.clone())
+      .call()
+      .inspect_err(|e| {
+        let err_msg = match e {
+          ureq::Error::StatusCode(code) => match code {
+            401 => "unauthorized request".to_string(),
+            404 => "resource not found".to_string(),
+            _ => format!("unexpected response: {}", code),
+          },
+
+          _ => "unknown http error".to_string(),
+        };
+        panic!("Error during GET {}: {}", path, err_msg);
+      })
+      .unwrap()
+      .body_mut()
+      .read_json()
+      .unwrap()
   }
 
-  async fn get_json<T: for<'a> Deserialize<'a>>(&self, path: &str) -> anyhow::Result<T> {
-    let r = self.request(reqwest::Method::GET, path)?.build()?;
-    let r = self.json(r).await?;
-    Ok(r)
+  fn post<T: Serialize, R: for<'a> Deserialize<'a>>(&self, path: &str, body: &T) -> R {
+    ureq::post(self.baseurl.join(path).unwrap().to_string())
+      .header("X-ZT1-AUTH", self.token.clone())
+      .send_json(body)
+      .inspect_err(|e| {
+        let err_msg = match e {
+          ureq::Error::StatusCode(code) => match code {
+            401 => "unauthorized request".to_string(),
+            404 => "resource not found".to_string(),
+            _ => format!("unexpected response: {}", code),
+          },
+
+          _ => "unknown http error".to_string(),
+        };
+        panic!("Error during POST {}: {}", path, err_msg);
+      })
+      .unwrap()
+      .body_mut()
+      .read_json()
+      .unwrap()
   }
 
-  async fn post<T: Serialize, R: for<'a> Deserialize<'a>>(&self, path: &str, body: &T) -> anyhow::Result<R> {
-    let r = self
-      .request(reqwest::Method::POST, path)?
-      .header("content-type", "application/json")
-      .body(serde_json::to_string(body)?)
-      .build()?;
-    let response = self.json(r).await?;
-    Ok(response)
-  }
+  fn delete(&self, path: &str) {
+    ureq::delete(self.baseurl.join(path).unwrap().to_string())
+      .header("X-ZT1-AUTH", self.token.clone())
+      .call()
+      .inspect_err(|e| {
+        let err_msg = match e {
+          ureq::Error::StatusCode(code) => match code {
+            401 => "unauthorized request".to_string(),
+            404 => "resource not found".to_string(),
+            _ => format!("unexpected response: {}", code),
+          },
 
-  async fn delete(&self, path: &str) -> anyhow::Result<()> {
-    let r = self.request(reqwest::Method::DELETE, path)?.build()?;
-    let _ = self.exec(r).await?;
-    Ok(())
+          _ => "unknown http error".to_string(),
+        };
+        panic!("Error during DELETE {}: {}", path, err_msg);
+      })
+      .unwrap();
   }
 
   /// Get Controller Status
   /// Check for controller function and return controller status.
   /// Sends a `GET` request to `/controller`
-  pub async fn get_controller_status(&self) -> anyhow::Result<types::ControllerStatus> {
-    self.get_json("/controller").await
-  }
+  pub fn get_controller_status(&self) -> types::ControllerStatus { self.get("/controller") }
 
   /// List Networks
   /// List IDs of all networks hosted by this controller.
   /// Sends a `GET` request to `/controller/network`
-  pub async fn get_controller_networks(&self) -> anyhow::Result<Vec<String>> {
-    self.get_json("/controller/network").await
-  }
+  pub fn get_controller_networks(&self) -> Vec<String> { self.get("/controller/network") }
 
   /// Get Network by ID
   /// Get details of a network by its ID.
   /// Sends a `GET` request to `/controller/network/{networkID}`
-  pub async fn get_controller_network(&self, network_id: &str) -> anyhow::Result<types::ControllerNetwork> {
+  pub fn get_controller_network(&self, network_id: &str) -> types::ControllerNetwork {
     let path = format!("/controller/network/{}", network_id);
-    self.get_json(&path).await
+    self.get(&path)
   }
 
   /// Create or Update a Network
   /// Sends a `POST` request to `/controller/network/{networkID}`
-  pub async fn set_controller_network(
-    &self, network_id: &str, body: &types::ControllerNetwork,
-  ) -> anyhow::Result<types::ControllerNetwork> {
-    self.post(&format!("/controller/network/{}", network_id), body).await
+  pub fn set_controller_network(&self, network_id: &str, body: &types::ControllerNetwork) -> types::ControllerNetwork {
+    self.post(&format!("/controller/network/{}", network_id), body)
   }
 
   /// Generate Random Network ID
   /// Create a new network with a random ID.
   /// Sends a `POST` request to `/controller/network/{controllerID}`
-  pub async fn generate_controller_network(
+  pub fn generate_controller_network(
     &self, controller_id: &str, body: &types::ControllerNetwork,
-  ) -> anyhow::Result<types::ControllerNetwork> {
-    self.post(&format!("/controller/network/{}", controller_id), body).await
+  ) -> types::ControllerNetwork {
+    self.post(&format!("/controller/network/{}", controller_id), body)
   }
 
   /// List Network Members
   /// JSON object containing all member IDs as keys and their memberRevisionCounter values as values.
   /// Sends a `GET` request to `/controller/network/{networkID}/member`
-  pub async fn get_controller_network_members(
-    &self, network_id: &str,
-  ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
-    self.get_json(&format!("/controller/network/{}/member", network_id)).await
+  pub fn get_controller_network_members(&self, network_id: &str) -> std::collections::HashMap<String, i64> {
+    self.get(&format!("/controller/network/{}/member", network_id))
   }
 
   /// Get Network Member Details by ID
   /// Sends a `GET` request to `/controller/network/{networkID}/member/{nodeID}`
-  pub async fn get_controller_network_member(
-    &self, network_id: &str, node_id: &str,
-  ) -> anyhow::Result<types::ControllerNetworkMember> {
-    self.get_json(&format!("/controller/network/{}/member/{}", network_id, node_id)).await
+  pub fn get_controller_network_member(&self, network_id: &str, node_id: &str) -> types::ControllerNetworkMember {
+    self.get(&format!("/controller/network/{}/member/{}", network_id, node_id))
   }
 
-  pub async fn update_controller_network_member(
+  pub fn update_controller_network_member(
     &self, network_id: &str, node_id: &str, body: &types::ControllerNetworkMember,
-  ) -> anyhow::Result<types::ControllerNetworkMember> {
-    self.post(&format!("/controller/network/{}/member/{}", network_id, node_id), body).await
+  ) -> types::ControllerNetworkMember {
+    self.post(&format!("/controller/network/{}/member/{}", network_id, node_id), body)
   }
 
   /// Node status and addressing info
   /// Sends a `GET` request to `/status`
-  pub async fn get_status(&self) -> anyhow::Result<types::Status> { self.get_json("/status").await }
+  pub fn get_status(&self) -> types::Status { self.get("/status") }
 
   /// Get all network memberships
   /// Sends a `GET` request to `/network`
-  pub async fn get_networks(&self) -> anyhow::Result<Vec<types::Network>> { self.get_json("/network").await }
+  pub fn get_networks(&self) -> Vec<types::Network> { self.get("/network") }
 
   /// Get a joined Network membership configuration by Network ID
   /// Sends a `GET` request to `/network/{networkID}`
-  pub async fn get_network(&self, network_id: &str) -> anyhow::Result<types::Network> {
-    self.get_json(&format!("/network/{}", network_id)).await
-  }
+  pub fn get_network(&self, network_id: &str) -> types::Network { self.get(&format!("/network/{}", network_id)) }
 
   /// Join a network or update its configuration by Network ID
   /// Sends a `POST` request to `/network/{networkID}`
-  pub async fn update_network(&self, network_id: &str, body: &types::Network) -> anyhow::Result<types::Network> {
-    self.post(&format!("/network/{}", network_id), body).await
+  pub fn update_network(&self, network_id: &str, body: &types::Network) -> types::Network {
+    self.post(&format!("/network/{}", network_id), body)
   }
 
   /// Leave a network
   /// Sends a `DELETE` request to `/network/{networkID}`
-  pub async fn delete_network(&self, network_id: &str) -> anyhow::Result<()> {
-    self.delete(&format!("/network/{}", network_id)).await
-  }
+  pub fn delete_network(&self, network_id: &str) -> () { self.delete(&format!("/network/{}", network_id)) }
 
   /// Get all peers
   /// Sends a `GET` request to `/peer`
-  pub async fn get_peers(&self) -> anyhow::Result<Vec<types::Peer>> { self.get_json("/peer").await }
+  pub fn get_peers(&self) -> Vec<types::Peer> { self.get("/peer") }
 
   /// Get information about a specific peer by Node ID
   /// Sends a `GET` request to `/peer/{address}`
-  pub async fn get_peer(&self, address: &str) -> anyhow::Result<types::Peer> {
-    self.get_json(&format!("/peer/{}", address)).await
-  }
+  pub fn get_peer(&self, address: &str) -> types::Peer { self.get(&format!("/peer/{}", address)) }
 }

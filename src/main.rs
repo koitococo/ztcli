@@ -1,28 +1,21 @@
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::HashMap, fmt::Display, fs::exists, rc::Rc};
-use tokio::fs;
+use std::{cell::RefCell, collections::HashMap, fs::exists, rc::Rc};
 mod ztapi;
 use crate::ztapi::Client;
 
-fn pretty_print<T: Display>(obj: &T) {
-  eprintln!("{}", obj);
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-  if std::fs::exists(".env")? {
-    let _ = dotenvy::dotenv()?;
+fn main() {
+  if std::fs::exists(".env").unwrap() {
+    dotenvy::dotenv().unwrap();
   }
 
-  env_logger::init();
-  Args::parse().apply(()).await
+  Args::parse().apply(())
 }
 
 trait Apply {
   type Context;
 
-  async fn apply(self, ctx: Self::Context) -> anyhow::Result<()>;
+  fn apply(self, ctx: Self::Context);
 }
 
 #[derive(Debug, Parser)]
@@ -57,24 +50,36 @@ struct Args {
 impl Apply for Args {
   type Context = ();
 
-  async fn apply(self, _: Self::Context) -> anyhow::Result<()> {
+  fn apply(self, _: Self::Context) {
     match self.cmd {
-      Command::Completions(args) => args.apply(()).await?,
+      Command::Completions(args) => {
+        use clap::CommandFactory as _;
+
+        clap_complete::generate(
+          args.shell,
+          &mut Args::command(),
+          std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .map(|v| v.to_string_lossy().to_string())
+            .unwrap_or("ztcli".to_string()),
+          &mut std::io::stdout(),
+        );
+      }
       _ => {
-        let Some(token) = self.token.clone().or_else(|| match std::fs::read_to_string(&self.token_path) {
-          Ok(content) => Some(content),
-          Err(e) => {
-            log::error!("Failed to read token from path: {:?}", e);
-            None
-          }
-        }) else {
-          anyhow::bail!("No authentication token provided");
-        };
-        let client = ztapi::Client::new(self.endpoint.as_str(), &token)?;
-        self.cmd.apply(client).await?;
+        let token = self
+          .token
+          .clone()
+          .or_else(|| {
+            std::fs::read_to_string(&self.token_path)
+              .inspect_err(|e| eprintln!("Failed to read token: {:?}", e))
+              .ok()
+          })
+          .expect("No token is provided");
+        let client = ztapi::Client::new(self.endpoint.as_str(), &token);
+        self.cmd.apply(client);
       }
     }
-    Ok(())
   }
 }
 
@@ -85,29 +90,17 @@ enum Command {
   /// Show status of the node
   Status,
 
-  /// List all joined networks
-  Networks,
-
-  /// Show information about a specific network
+  /// Show information about a specific network if network ID is provided; otherwise, list all networks
   Network(NetArgs),
 
   /// Join a network or Update an existing network
   Join(NetJoinArgs),
 
   /// Leave a network
-  Leave(NetArgs),
+  Leave(NetLeaveArgs),
 
-  /// List all peers
-  Peers,
-
-  /// Show information about a specific peer
+  /// Show information about a specific peer if peer ID is provided; otherwise, list all peers
   PeerInfo(PeerInfoArgs),
-
-  /// Show status of the controller
-  ControllerStatus,
-
-  /// List all networks managed by the controller
-  ControllerList,
 
   /// Manage controller networks
   Controller(CtrlNetArgs),
@@ -116,58 +109,48 @@ enum Command {
 impl Apply for Command {
   type Context = Client;
 
-  async fn apply(self, client: Self::Context) -> anyhow::Result<()> {
+  fn apply(self, client: Self::Context) {
     match self {
       Self::Status => {
-        let r = client.get_status().await?;
-        log::info!("Node status: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::Networks => {
-        let r = client.get_networks().await?;
-        log::info!("Networks information: {:?}", r);
-        for i in r {
-          pretty_print(&i);
-        }
+        eprintln!("Node status: {}", client.get_status());
+        eprintln!("Controller status: {}", client.get_controller_status());
       }
       Self::Network(args) => {
-        let r = client.get_network(&args.network_id).await?;
-        log::info!("Network information: {:?}", r);
-        pretty_print(&r);
+        if let Some(network_id) = args.network_id {
+          eprintln!("Network information: {}", client.get_network(&network_id));
+        } else {
+          let r = client.get_networks();
+          eprintln!("Networks information: {}", r.len());
+          for i in r {
+            eprintln!("  {}", i);
+          }
+        }
       }
       Self::Join(args) => {
-        let r = client.update_network(&args.network_id.clone(), &args.into()).await?;
-        log::info!("Network joined or updated successfully: {:?}", r);
-        pretty_print(&r);
+        eprintln!(
+          "{}",
+          client.update_network(&args.network_id.clone(), &args.into())
+        );
       }
       Self::Leave(args) => {
-        client.delete_network(&args.network_id).await?;
-        log::info!("Network deleted successfully");
+        client.delete_network(&args.network_id);
+        eprintln!("Network deleted successfully");
       }
-      Self::Peers => {
-        let r = client.get_peers().await?;
-        log::info!("Peers information: {:?}", r);
-        for i in r {
-          pretty_print(&i);
+      Self::PeerInfo(args) => {
+        if let Some(peer_id) = args.peer_id {
+          let r = client.get_peer(&peer_id);
+          eprintln!("Peer information: {}", r);
+        } else {
+          let r = client.get_peers();
+          eprintln!("Peers information: {}", r.len());
+          for i in r {
+            eprintln!("  {}", i);
+          }
         }
       }
-      Self::PeerInfo(args) => args.apply(client).await?,
-      Self::ControllerStatus => {
-        let r = client.get_controller_status().await?;
-        log::info!("Controller status: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::ControllerList => {
-        let r = client.get_controller_networks().await?;
-        log::info!("Controller networks: {:?}", r);
-        for i in r {
-          pretty_print(&i);
-        }
-      }
-      Self::Controller(args) => args.apply(client).await?,
+      Self::Controller(args) => args.apply(client),
       _ => unreachable!(),
     }
-    Ok(())
   }
 }
 
@@ -176,34 +159,14 @@ struct CompletionsArgs {
   shell: clap_complete::Shell,
 }
 
-impl Apply for CompletionsArgs {
-  type Context = ();
-
-  async fn apply(self, _: Self::Context) -> anyhow::Result<()> {
-    use clap::CommandFactory as _;
-
-    clap_complete::generate(
-      self.shell,
-      &mut Args::command(),
-      std::env::current_exe()
-        .unwrap()
-        .file_name()
-        .map(|v| v.to_string_lossy().to_string())
-        .unwrap_or("ztcli".to_string()),
-      &mut std::io::stdout(),
-    );
-    Ok(())
-  }
-}
-
 #[derive(Debug, Parser)]
 struct CtrlNetArgs {
   #[clap(long, short)]
   /// ID of the network to operate on
-  network_id: String,
+  network_id: Option<String>,
 
   #[clap(subcommand)]
-  cmd: CtrlNetCmds,
+  cmd: Option<CtrlNetCmds>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -214,7 +177,25 @@ struct CtrlNetStates {
 impl Apply for CtrlNetArgs {
   type Context = Client;
 
-  async fn apply(self, client: Self::Context) -> anyhow::Result<()> { self.cmd.apply((client, self.network_id)).await }
+  fn apply(self, client: Self::Context) {
+    match (self.network_id, self.cmd) {
+      (None, None) => {
+        let r = client.get_controller_networks();
+        eprintln!("Controller networks: {:?}", r.len());
+        for i in r {
+          eprintln!("  {}", i);
+        }
+      }
+      (Some(network_id), Some(cmd)) => cmd.apply((client, network_id)),
+      (Some(network_id), None) => {
+        let r = client.get_controller_network(&network_id);
+        eprintln!("Network information: {}", r);
+      }
+      (None, Some(_)) => {
+        eprintln!("Network ID is required when a command is specified");
+      }
+    }
+  }
 }
 
 #[derive(Debug, Parser)]
@@ -225,19 +206,13 @@ enum CtrlNetCmds {
   /// Update an existing network
   Update(Box<CtrlNetParams>),
 
-  /// Show member info
+  /// Show member info if member ID is provided; otherwise, list all members
   Member(CtrlNetMemArgs),
 
   /// Update member information
   MemberUpdate(CtrlNetMemUpdateArgs),
 
   MemberTag(CtrlNetMemTagArgs),
-
-  /// Show details of the network
-  Info,
-
-  /// List all members of the network
-  Members,
 }
 
 type CtrlNetMemTagStatesRef = Rc<RefCell<Option<CtrlNetMemTagStates>>>;
@@ -245,71 +220,69 @@ type CtrlNetMemTagStatesRef = Rc<RefCell<Option<CtrlNetMemTagStates>>>;
 impl Apply for CtrlNetCmds {
   type Context = (Client, String);
 
-  async fn apply(self, (client, network_id): Self::Context) -> anyhow::Result<()> {
+  fn apply(self, (client, network_id): Self::Context) {
     const STATE_PATH: &str = "ztcli.json";
 
     let mut controller_state: CtrlNetStates = 'load_state: {
-      if !exists(STATE_PATH)? {
+      if !exists(STATE_PATH).unwrap() {
         break 'load_state CtrlNetStates { ..Default::default() };
       }
-      let content = fs::read_to_string(STATE_PATH).await?;
-      serde_json::from_str(&content)?
+      let content = std::fs::read_to_string(STATE_PATH).unwrap();
+      serde_json::from_str(&content).unwrap()
     };
 
     let network_state = controller_state.networks.remove(&network_id).unwrap_or_default();
     let network_state = Rc::new(RefCell::new(Some(network_state)));
     match self {
       Self::Create(args) => {
-        let r = client.generate_controller_network(&network_id, &(*args).into()).await?;
-        log::info!("Network created successfully: {:?}", r);
-        pretty_print(&r);
+        eprintln!(
+          "Network created successfully: {}",
+          client.generate_controller_network(&network_id, &(*args).into())
+        );
       }
       Self::Update(args) => {
-        let r = client.set_controller_network(&network_id, &(*args).into()).await?;
-        log::info!("Network updated successfully: {:?}", r);
-        pretty_print(&r);
+        eprintln!(
+          "Network updated successfully: {}",
+          client.set_controller_network(&network_id, &(*args).into())
+        );
       }
       Self::Member(args) => {
-        let r = client.get_controller_network_member(&network_id, &args.member_id).await?;
-        log::info!("Member information: {:?}", r);
-        pretty_print(&r);
+        if let Some(member_id) = args.member_id {
+          eprintln!(
+            "Member information: {}",
+            client.get_controller_network_member(&network_id, &member_id)
+          );
+        } else {
+          let r = client.get_controller_network_members(&network_id);
+          eprintln!("Members information: {}", r.len());
+          let state = network_state.borrow();
+          let state = state.as_ref().unwrap();
+          for (k, v) in r {
+            let msg = if let Some(tag) = state.tags.get(&k) {
+              format!("{k}: {v} ({tag})")
+            } else {
+              format!("{k}: {v}")
+            };
+            eprintln!("  {}", msg);
+          }
+        }
       }
       Self::MemberUpdate(args) => {
-        let r = client.update_controller_network_member(&network_id, &args.member_id.clone(), &args.into()).await?;
-        log::info!("Member information: {:?}", r);
-        pretty_print(&r);
+        eprintln!(
+          "Member information: {}",
+          client.update_controller_network_member(&network_id, &args.member_id.clone(), &args.into())
+        );
       }
       Self::MemberTag(args) => {
-        args.apply(network_state.clone()).await?;
-      }
-      Self::Info => {
-        let r = client.get_controller_network(&network_id).await?;
-        log::info!("Network information: {:?}", r);
-        pretty_print(&r);
-      }
-      Self::Members => {
-        let r = client.get_controller_network_members(&network_id).await?;
-
-        log::info!("Members information: {:?}", r);
-        let state = network_state.borrow();
-        let state = state.as_ref().unwrap();
-        for (k, v) in r {
-          let msg = if let Some(tag) = state.tags.get(&k) {
-            format!("{k}: {v} ({tag})")
-          } else {
-            format!("{k}: {v}")
-          };
-          pretty_print(&msg);
-        }
+        args.apply(network_state.clone());
       }
     }
     let content = {
       let mut state = network_state.borrow_mut();
       controller_state.networks.insert(network_id, state.take().unwrap());
-      serde_json::to_string(&controller_state)?
+      serde_json::to_string(&controller_state).expect("unable to serialize states")
     };
-    fs::write(STATE_PATH, content).await?;
-    Ok(())
+    std::fs::write(STATE_PATH, content).unwrap();
   }
 }
 
@@ -405,7 +378,7 @@ impl From<CtrlNetParams> for crate::ztapi::types::ControllerNetwork {
         .into_iter()
         .filter_map(|v| {
           let Some((start, end)) = v.split_once("-") else {
-            log::warn!("Invalid IP assignment pool format: {}", v);
+            eprintln!("Invalid IP assignment pool format: {}", v);
             return None;
           };
           Some(crate::ztapi::types::ControllerNetworkIpAssignmentPoolsItem {
@@ -464,7 +437,7 @@ impl From<CtrlNetParams> for crate::ztapi::types::ControllerNetwork {
 struct CtrlNetMemArgs {
   #[clap(long, short)]
   /// ID of the member to operate on
-  member_id: String,
+  member_id: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -559,23 +532,22 @@ struct CtrlNetMemTagStates {
 impl Apply for CtrlNetMemTagArgs {
   type Context = CtrlNetMemTagStatesRef;
 
-  async fn apply(self, ref_state: Self::Context) -> anyhow::Result<()> {
+  fn apply(self, ref_state: Self::Context) {
     let mut borrowed_state = ref_state.borrow_mut();
     let network_state = borrowed_state.as_mut().unwrap();
     if let Some(tag) = self.tag {
       if tag.is_empty() {
         network_state.tags.remove(&self.member_id);
-        log::info!("Tag removed for {}", self.member_id);
+        eprintln!("Tag removed for {}", self.member_id);
       } else {
         network_state.tags.insert(self.member_id.clone(), tag.clone());
-        log::info!("Tag set for {}: {}", self.member_id, tag);
+        eprintln!("Tag set for {}: {}", self.member_id, tag);
       }
     } else if let Some(tag) = network_state.tags.get(&self.member_id) {
-      pretty_print(tag);
+      eprintln!("Tag for {}: {}", self.member_id, tag);
     } else {
-      log::info!("No tag found for {}", self.member_id);
+      eprintln!("No tag found for {}", self.member_id);
     }
-    Ok(())
   }
 }
 
@@ -583,22 +555,17 @@ impl Apply for CtrlNetMemTagArgs {
 struct PeerInfoArgs {
   #[clap(long, short)]
   /// ID of the peer to operate on
-  peer_id: String,
+  peer_id: Option<String>,
 }
-
-impl Apply for PeerInfoArgs {
-  type Context = Client;
-
-  async fn apply(self, client: Self::Context) -> anyhow::Result<()> {
-    let r = client.get_peer(&self.peer_id).await?;
-    log::info!("Peer information: {:?}", r);
-    pretty_print(&r);
-    Ok(())
-  }
+#[derive(Debug, Parser)]
+struct NetArgs {
+  #[clap(long, short)]
+  /// ID of the network to operate on
+  network_id: Option<String>,
 }
 
 #[derive(Debug, Parser)]
-struct NetArgs {
+struct NetLeaveArgs {
   #[clap(long, short)]
   /// ID of the network to operate on
   network_id: String,
