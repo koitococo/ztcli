@@ -127,10 +127,7 @@ impl Apply for Command {
         }
       }
       Self::Join(args) => {
-        eprintln!(
-          "{}",
-          client.update_network(&args.network_id.clone(), &args.into())
-        );
+        eprintln!("{}", client.update_network(&args.network_id.clone(), &args.into()));
       }
       Self::Leave(args) => {
         client.delete_network(&args.network_id);
@@ -346,7 +343,10 @@ struct CtrlNetParams {
   #[clap(long)]
   /// Routes for the network
   /// Format: "target", e.g., "192.168.1.0/24"
-  /// Currently, 'via' is not supported
+  /// or "target,via", e.g., "172.16.0.0/16,192.168.1.2"
+  /// 
+  /// This field can be specified multiple times to add multiple routes
+  /// When routes are specified, the existing routes will be replaced with the new ones, not appended.
   routes: Vec<String>,
 
   #[clap(long)]
@@ -400,9 +400,16 @@ impl From<CtrlNetParams> for crate::ztapi::types::ControllerNetwork {
         .routes
         .into_iter()
         .map(|v| {
-          crate::ztapi::types::ControllerNetworkRoutesItem {
-            target: Some(v),
-            via: None, // FIXME:
+          if let Some((target, via)) = v.split_once(",") {
+            crate::ztapi::types::ControllerNetworkRoutesItem {
+              target: Some(target.to_string()),
+              via: Some(via.to_string()),
+            }
+          } else {
+            crate::ztapi::types::ControllerNetworkRoutesItem {
+              target: Some(v),
+              via: None,
+            }
           }
         })
         .collect(),
