@@ -464,6 +464,12 @@ impl Client {
     self.post(&format!("/controller/network/{}/member/{}", network_id, node_id), body)
   }
 
+  /// Delete a network member by ID.
+  /// Sends a `DELETE` request to `/controller/network/{networkID}/member/{nodeID}`
+  pub fn delete_controller_network_member(&self, network_id: &str, node_id: &str) {
+    self.delete(&format!("/controller/network/{network_id}/member/{node_id}"));
+  }
+
   /// Node status and addressing info
   /// Sends a `GET` request to `/status`
   pub fn get_status(&self) -> types::Status { self.get("/status") }

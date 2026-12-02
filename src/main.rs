@@ -188,6 +188,13 @@ impl Apply for CtrlNetArgs {
         let r = client.get_controller_network(&network_id);
         eprintln!("Network information: {}", r);
       }
+      (None, Some(CtrlNetCmds::MemberDelete(_))) => {
+        clap::Error::raw(
+          clap::error::ErrorKind::MissingRequiredArgument,
+          "--network-id is required",
+        )
+        .exit();
+      }
       (None, Some(_)) => {
         eprintln!("Network ID is required when a command is specified");
       }
@@ -208,6 +215,9 @@ enum CtrlNetCmds {
 
   /// Update member information
   MemberUpdate(CtrlNetMemUpdateArgs),
+
+  /// Delete a member from the controller network
+  MemberDelete(CtrlNetMemDeleteArgs),
 
   MemberTag(CtrlNetMemTagArgs),
 }
@@ -269,6 +279,20 @@ impl Apply for CtrlNetCmds {
           "Member information: {}",
           client.update_controller_network_member(&network_id, &args.member_id.clone(), &args.into())
         );
+      }
+      Self::MemberDelete(args) => {
+        for (flag, id, len) in [("--network-id", network_id.as_str(), 16), ("--member-id", args.member_id.as_str(), 10)]
+        {
+          if id.len() != len || !id.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+            clap::Error::raw(
+              clap::error::ErrorKind::InvalidValue,
+              format!("{flag} must be a {len}-digit hexadecimal ID"),
+            )
+            .exit();
+          }
+        }
+        client.delete_controller_network_member(&network_id, &args.member_id);
+        eprintln!("Member {} deleted successfully", args.member_id);
       }
       Self::MemberTag(args) => {
         args.apply(network_state.clone());
@@ -519,6 +543,13 @@ impl From<CtrlNetMemUpdateArgs> for crate::ztapi::types::ControllerNetworkMember
       v_rev: params.v_rev,
     }
   }
+}
+
+#[derive(Debug, Parser)]
+struct CtrlNetMemDeleteArgs {
+  #[clap(long, short)]
+  /// ID of the member to delete
+  member_id: String,
 }
 
 #[derive(Debug, Parser)]
